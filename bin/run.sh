@@ -83,16 +83,23 @@ CLAUDE_CMD=(
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# --restricted ignores ~/.claude/settings.json, so Claude would lose the apiKeyHelper and env (ANTHROPIC_BASE_URL) the
-# rest of the machine authenticates with and fall back to a stale local OAuth token. --settings still applies under
-# --restricted: pass a minimal copy with only the apiKeyHelper and env.ANTHROPIC_BASE_URL (never printed); any other
-# env key stays out, so a future secret or provider switch in settings.json doesn't leak into this run.
-# No apiKeyHelper -> no --settings.
+# --restricted ignores ~/.claude/settings.json, so Claude would lose the credential the rest of the machine
+# authenticates with and fall back to a stale local OAuth token. --settings still applies under --restricted: pass a
+# minimal copy (umask 077, in the temp dir that is removed on exit, never printed) with only what authenticates:
+# - "pool" mode: the apiKeyHelper (when present) and env.ANTHROPIC_BASE_URL;
+# - "sia" credential mode (no apiKeyHelper): env.ANTHROPIC_AUTH_TOKEN or env.ANTHROPIC_API_KEY, with the base URL.
+# Any other env key stays out, so a future secret or provider switch in settings.json doesn't leak into this run.
+# Neither apiKeyHelper nor a token -> no --settings.
 USER_SETTINGS="${WHATS_NEW_USER_SETTINGS:-$HOME/.claude/settings.json}"
 AUTH_SETTINGS="$TMP_DIR/settings.json"
-if [[ -f "$USER_SETTINGS" ]] && jq -e '.apiKeyHelper | type == "string" and length > 0' "$USER_SETTINGS" >/dev/null 2>&1; then
-  (umask 077 && jq '{apiKeyHelper, env: ((.env // {}) | with_entries(select(.key == "ANTHROPIC_BASE_URL")))}' \
-     "$USER_SETTINGS" >"$AUTH_SETTINGS") \
+AUTH_FILTER='def nonempty: type == "string" and length > 0;
+  (.apiKeyHelper | nonempty) or ((.env // {}) | ((.ANTHROPIC_AUTH_TOKEN | nonempty) or (.ANTHROPIC_API_KEY | nonempty)))'
+AUTH_JSON='def nonempty: type == "string" and length > 0;
+  (if (.apiKeyHelper | nonempty) then {apiKeyHelper} else {} end)
+  + {env: ((.env // {}) | with_entries(select(.key == "ANTHROPIC_BASE_URL" or .key == "ANTHROPIC_AUTH_TOKEN"
+                                              or .key == "ANTHROPIC_API_KEY")))}'
+if [[ -f "$USER_SETTINGS" ]] && jq -e "$AUTH_FILTER" "$USER_SETTINGS" >/dev/null 2>&1; then
+  (umask 077 && jq "$AUTH_JSON" "$USER_SETTINGS" >"$AUTH_SETTINGS") \
     || fail "could not write the auth settings for claude"
   CLAUDE_CMD+=(--settings "$AUTH_SETTINGS")
 fi
